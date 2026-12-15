@@ -178,15 +178,43 @@ def content_display_error(snapshot):
     ))
 
 
-def same_goal(left, right):
-    # Status and updatedAt can change without replacing the goal. Never carry
-    # recovery over to a different objective, budget, or usage accounting.
-    return bool(left and right and all(left.get(key) == right.get(key) for key in (
-        "createdAt", "objective", "tokenBudget", "tokensUsed", "timeUsedSeconds",
-    )))
+def same_goal(left, right, *, include_usage=True):
+    # Status and updatedAt can change without replacing the goal. Usage can
+    # advance during compaction, but must stay unchanged before a mutation.
+    keys = ("createdAt", "objective", "tokenBudget")
+    if include_usage:
+        keys += ("tokensUsed", "timeUsedSeconds")
+    return bool(left and right and all(left.get(key) == right.get(key) for key in keys))
+
+
+def compaction_turn(snapshot, pending):
+    turn = snapshot["turn"]
+    return bool(turn and turn["id"] != pending["turn_id"] and any(
+        item.get("type") == "contextCompaction" for item in turn.get("items", [])
+    ))
+
+
+def compaction_completed(snapshot, pending):
+    return (compaction_turn(snapshot, pending) and snapshot["turn"]["status"] == "completed"
+            and not snapshot["turn"].get("error"))
 
 
 def recovery_reason(snapshot, record, errors_only=False):
+    compact = (record or {}).get("pending_compact")
+    if compact and same_goal(snapshot["goal"], compact["goal"], include_usage=False):
+        turn = snapshot["turn"]
+        if (turn and turn["id"] != compact["turn_id"]
+                and (turn["status"] in {"failed", "interrupted"} or turn.get("error"))):
+            return "compaction-failed"
+        running = (snapshot["thread"]["status"]["type"] == "active"
+                   or (turn and turn["status"] == "inProgress"))
+        if ((compaction_completed(snapshot, compact) or running)
+                and snapshot["goal"]["status"] in {"active", "blocked", "stalled"}):
+            # Compaction can consume tokens. Keep the current accounting and
+            # enforce its budget, while retaining the original recovery reason.
+            snapshot = {**snapshot, "goal": {**snapshot["goal"], "status": "active"}}
+            return blocked_reason(snapshot, errors_only=False)
+    # Finish recovery from state written by versions that used thread/revert.
     pending = (record or {}).get("pending_revert")
     if pending and snapshot["turn"] is None and same_goal(snapshot["goal"], pending["goal"]):
         if snapshot["goal"]["status"] in {"active", "blocked", "stalled"}:
@@ -297,6 +325,13 @@ class Watchdog:
         snapshot = self.rpc.snapshot(thread_id)
         now = self.clock()
         record = self.state.sessions.get(thread_id)
+        compact = (record or {}).get("pending_compact")
+        if compact and (not same_goal(snapshot["goal"], compact["goal"], include_usage=False)
+                        or (snapshot["turn"] and snapshot["turn"]["id"] != compact["turn_id"]
+                            and snapshot["turn"]["status"] == "completed"
+                            and not snapshot["turn"].get("error")
+                            and not compaction_turn(snapshot, compact))):
+            record.pop("pending_compact")
         pending = (record or {}).get("pending_revert")
         if pending and (not same_goal(snapshot["goal"], pending["goal"])
                         or (snapshot["turn"] and snapshot["turn"]["id"] != pending["turn_id"])):
@@ -310,7 +345,7 @@ class Watchdog:
                 if now - record["running_since"] >= self.args.reset_after:
                     record["attempts"] = 0
                     record["next_attempt"] = 0
-            else:
+            elif reason != "compaction-failed":
                 self.state.sessions.pop(thread_id, None)
             LOG.debug("Skip %s: %s", thread_id, reason)
             return reason
@@ -325,11 +360,11 @@ class Watchdog:
         record["running_since"] = None
         due = max(record["idle_since"] + self.args.idle_seconds, record.get("next_attempt", 0))
         if self.args.dry_run:
-            action = "revert before first turn, then /goal resume" if content_display_error(snapshot) else "/goal resume"
+            action = "/compact, then /goal resume" if content_display_error(snapshot) else "/goal resume"
             LOG.info("DRY RUN %s: would %s in %.0fs (runtime=%s, turn=%s)",
                      thread_id, action, max(0, due - now), snapshot["thread"]["status"]["type"],
                      (snapshot["turn"] or {}).get("status", "none"))
-            return "would-revert-and-resume" if content_display_error(snapshot) else "would-resume"
+            return "would-compact-and-resume" if content_display_error(snapshot) else "would-resume"
         if now < due:
             return "cooldown"
 
@@ -359,36 +394,28 @@ class Watchdog:
                     or not same_goal(fresh["goal"], snapshot["goal"])):
                 return "changed-after-load"
         if content_display_error(fresh):
-            if fresh["thread"].get("ephemeral") or fresh["thread"].get("historyMode") == "legacy":
-                LOG.warning("Skip %s: thread/revert requires persistent paginated history", thread_id)
-                return "unsupported-revert"
-            turns = self.rpc.call("thread/turns/list", {
-                "threadId": thread_id, "limit": 1, "sortDirection": "asc",
-            })["data"]
-            if not turns:
-                return "missing-first-turn"
             before = fresh
             fresh = self.rpc.snapshot(thread_id)
             if (blocked_reason(fresh, self.args.errors_only) or fingerprint(fresh) != key
                     or not same_goal(fresh["goal"], before["goal"])
                     or not content_display_error(fresh)):
-                return "changed-before-revert"
-            # Persist before the destructive RPC: if its response is lost, an
-            # empty history on reconnect still authorizes resuming this goal.
-            record["pending_revert"] = {"goal": fresh["goal"], "turn_id": key[1],
-                                        "first_turn_id": turns[0]["id"]}
+                return "changed-before-compact"
+            # The RPC only queues compaction. Persist its reason so subsequent
+            # scans (and restarts) can wait for the completed compaction turn.
+            record["pending_compact"] = {"goal": fresh["goal"], "turn_id": key[1]}
             self.state.save()
-            self.rpc.call("thread/revert", {
-                "threadId": thread_id, "beforeTurnId": turns[0]["id"],
-            })
-            LOG.info("REVERT %s: removed all turns starting at %s", thread_id, turns[0]["id"])
+            self.rpc.call("thread/compact/start", {"threadId": thread_id})
+            LOG.info("COMPACT %s: /compact requested", thread_id)
             fresh = self.rpc.snapshot(thread_id)
-            if (fresh["turn"] is not None
-                    or not same_goal(fresh["goal"], record["pending_revert"]["goal"])
+            if (not same_goal(fresh["goal"], record["pending_compact"]["goal"], include_usage=False)
+                    or fresh["goal"]["status"] not in {"active", "blocked", "stalled"}):
+                return "changed-after-compact"
+            if (not compaction_completed(fresh, record["pending_compact"])
                     or recovery_reason(fresh, record, self.args.errors_only)):
-                return "changed-after-revert"
+                return "compacting"
         self.rpc.resume(thread_id)
-        if record.pop("pending_revert", None) is not None:
+        compact = record.pop("pending_compact", None)
+        if record.pop("pending_revert", None) is not None or compact is not None:
             self.state.save()
         LOG.info("RESUME %s: /goal resume, attempt=%s, cooldown=%.0fs", thread_id, record["attempts"], delay)
         # The server sends the RPC response before applying runtime effects, so

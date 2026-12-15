@@ -35,7 +35,7 @@ class FakeRpc:
         self.before_read = None
         self.resume_error = None
         self.requests = []
-        self.first_turn_id = "oldest-turn"
+        self.compact_immediately = True
 
     def threads(self):
         return [{"id": key} for key in self.snapshots]
@@ -55,11 +55,16 @@ class FakeRpc:
         self.requests.append((method, params))
         if method == "thread/resume":
             self.snapshots[params["threadId"]]["thread"]["status"] = {"type": "idle"}
-        elif method == "thread/turns/list":
-            return {"data": [{"id": self.first_turn_id}]}
-        elif method == "thread/revert":
-            self.snapshots[params["threadId"]]["turn"] = None
+        elif method == "thread/compact/start" and self.compact_immediately:
+            self.finish_compaction(params["threadId"])
         return {}
+
+    def finish_compaction(self, thread_id="t1", status="completed"):
+        self.snapshots[thread_id]["turn"] = {
+            "id": "compact-turn", "status": status, "error": None,
+            "items": [{"id": "compact-item", "type": "contextCompaction"}],
+        }
+        self.snapshots[thread_id]["thread"]["status"] = {"type": "idle"}
 
 
 class PolicyTests(unittest.TestCase):
@@ -200,20 +205,19 @@ class WatchdogTests(unittest.TestCase):
             **kwargs,
         )
 
-    def test_content_failure_reverts_before_oldest_turn_then_resumes_same_goal(self):
+    def test_content_failure_compacts_then_resumes_same_goal(self):
         self.content_failure(goal="blocked", turn_status="interrupted")
         self.args.errors_only = True
         goal = copy.deepcopy(self.rpc.snapshots["t1"]["goal"])
         self.assertEqual(self.watch.scan()["resumed"], 1)
         self.assertEqual(self.rpc.actions, [
-            ("thread/turns/list", "t1"), ("thread/revert", "t1"), ("resume", "t1"),
+            ("thread/compact/start", "t1"), ("resume", "t1"),
         ])
         self.assertEqual(self.rpc.requests, [
-            ("thread/turns/list", {"threadId": "t1", "limit": 1, "sortDirection": "asc"}),
-            ("thread/revert", {"threadId": "t1", "beforeTurnId": "oldest-turn"}),
+            ("thread/compact/start", {"threadId": "t1"}),
         ])
         self.assertEqual(self.rpc.snapshots["t1"]["goal"], goal)
-        self.assertNotIn("pending_revert", State(self.path).sessions["t1"])
+        self.assertNotIn("pending_compact", State(self.path).sessions["t1"])
 
     def test_content_failure_keeps_idle_grace(self):
         self.content_failure()
@@ -224,35 +228,35 @@ class WatchdogTests(unittest.TestCase):
         self.assertEqual(self.rpc.actions, [])
         self.now += 1
         self.watch.scan()
-        self.assertIn(("thread/revert", "t1"), self.rpc.actions)
+        self.assertIn(("thread/compact/start", "t1"), self.rpc.actions)
 
-    def test_content_failure_dry_run_only_describes_reset(self):
+    def test_content_failure_dry_run_only_describes_compaction(self):
         self.content_failure(runtime="notLoaded")
         self.args.dry_run = True
         with self.assertLogs("autoresume", level="INFO") as logs:
-            self.assertEqual(self.watch.scan()["would-revert-and-resume"], 1)
-        self.assertIn("revert before first turn", " ".join(logs.output))
+            self.assertEqual(self.watch.scan()["would-compact-and-resume"], 1)
+        self.assertIn("/compact, then /goal resume", " ".join(logs.output))
         self.assertEqual(self.rpc.actions, [])
         self.assertFalse(self.path.exists())
 
-    def test_content_failure_loads_dormant_thread_before_revert(self):
+    def test_content_failure_loads_dormant_thread_before_compact(self):
         self.content_failure(runtime="notLoaded")
         self.watch.scan()
         self.assertEqual(self.rpc.actions, [
-            ("thread/resume", "t1"), ("thread/turns/list", "t1"),
-            ("thread/revert", "t1"), ("resume", "t1"),
+            ("thread/resume", "t1"), ("thread/compact/start", "t1"), ("resume", "t1"),
         ])
 
-    def test_unsupported_history_never_falls_back_to_resume(self):
+    def test_compaction_does_not_require_revert_specific_history(self):
         for metadata in [{"historyMode": "legacy"}, {"ephemeral": True}]:
             with self.subTest(metadata=metadata):
                 self.content_failure()
                 self.state.sessions.clear()
+                self.rpc.actions.clear()
                 self.rpc.snapshots["t1"]["thread"].update(metadata)
-                self.assertEqual(self.watch.scan()["unsupported-revert"], 1)
-                self.assertEqual(self.rpc.actions, [])
+                self.assertEqual(self.watch.scan()["resumed"], 1)
+                self.assertEqual(self.rpc.actions, [("thread/compact/start", "t1"), ("resume", "t1")])
 
-    def test_content_failure_rechecks_for_user_changes_before_revert(self):
+    def test_content_failure_rechecks_for_user_changes_before_compact(self):
         for change in ["pause", "running", "new-turn", "objective", "error"]:
             with self.subTest(change=change):
                 self.content_failure()
@@ -277,20 +281,20 @@ class WatchdogTests(unittest.TestCase):
                             s["turn"]["error"] = {"codexErrorInfo": "serverOverloaded"}
 
                 self.rpc.before_read = race
-                self.assertEqual(self.watch.scan()["changed-before-revert"], 1)
-                self.assertEqual(self.rpc.actions, [("thread/turns/list", "t1")])
+                self.assertEqual(self.watch.scan()["changed-before-compact"], 1)
+                self.assertEqual(self.rpc.actions, [])
 
-    def test_lost_revert_response_recovers_after_restart_without_second_revert(self):
+    def test_lost_compact_response_recovers_after_restart_without_second_compact(self):
         self.content_failure(goal="blocked")
         self.args.errors_only = True
         original = self.rpc.call
 
         def lost_response(method, params):
-            if method == "thread/revert":
-                pending = State(self.path).sessions["t1"]["pending_revert"]
+            if method == "thread/compact/start":
+                pending = State(self.path).sessions["t1"]["pending_compact"]
                 self.assertEqual(pending["goal"], self.rpc.snapshots["t1"]["goal"])
                 original(method, params)
-                raise TimeoutError("revert response lost")
+                raise TimeoutError("compact response lost")
             return original(method, params)
 
         self.rpc.call = lost_response
@@ -301,37 +305,39 @@ class WatchdogTests(unittest.TestCase):
         self.assertEqual(self.watch.scan()["cooldown"], 1)
         self.now += 60
         self.assertEqual(self.watch.scan()["resumed"], 1)
-        self.assertEqual(self.rpc.actions.count(("thread/revert", "t1")), 1)
+        self.assertEqual(self.rpc.actions.count(("thread/compact/start", "t1")), 1)
         self.assertEqual(self.rpc.actions[-1], ("resume", "t1"))
 
-    def test_revert_failure_never_resumes(self):
+    def test_compact_failure_never_resumes(self):
         self.content_failure()
         original = self.rpc.call
 
         def fail(method, params):
-            if method == "thread/revert":
-                raise RpcError(method, {"message": "unsupported history"})
+            if method == "thread/compact/start":
+                raise RpcError(method, {"message": "unsupported method"})
             return original(method, params)
 
         self.rpc.call = fail
         self.assertEqual(self.watch.scan()["rpc-error"], 1)
+        self.now += 60
+        self.assertEqual(self.watch.scan()["rpc-error"], 1)
         self.assertNotIn(("resume", "t1"), self.rpc.actions)
 
-    def test_user_pause_after_revert_prevents_resume(self):
+    def test_user_pause_after_compact_prevents_resume(self):
         self.content_failure()
         original = self.rpc.call
 
         def pause(method, params):
             result = original(method, params)
-            if method == "thread/revert":
+            if method == "thread/compact/start":
                 self.rpc.snapshots["t1"]["goal"]["status"] = "paused"
             return result
 
         self.rpc.call = pause
-        self.assertEqual(self.watch.scan()["changed-after-revert"], 1)
+        self.assertEqual(self.watch.scan()["changed-after-compact"], 1)
         self.assertNotIn(("resume", "t1"), self.rpc.actions)
 
-    def test_pending_reset_does_not_resume_replaced_goal(self):
+    def test_pending_compact_does_not_resume_replaced_goal(self):
         self.content_failure(goal="blocked")
         self.rpc.resume_error = TimeoutError("resume response lost")
         with self.assertRaises(TimeoutError):
@@ -342,6 +348,78 @@ class WatchdogTests(unittest.TestCase):
         self.now += 60
         self.assertEqual(self.watch.scan()["goal-blocked"], 1)
         self.assertEqual(self.rpc.actions.count(("resume", "t1")), 1)
+
+    def test_async_compaction_waits_without_blocking_other_sessions(self):
+        self.content_failure(goal="blocked")
+        self.args.errors_only = True
+        self.rpc.compact_immediately = False
+        self.rpc.snapshots["t2"] = snapshot()
+        self.assertEqual(self.watch.scan()["compacting"], 1)
+        self.assertEqual(self.rpc.actions, [("thread/compact/start", "t1"), ("resume", "t2")])
+        self.rpc.snapshots.pop("t2")
+        self.rpc.finish_compaction(status="inProgress")
+        self.rpc.snapshots["t1"]["thread"]["status"] = {"type": "active"}
+        self.now += 120
+        self.assertEqual(self.watch.scan()["running-or-waiting"], 1)
+        self.watch.state = State(self.path)
+        self.rpc.finish_compaction()
+        self.assertEqual(self.watch.scan()["resumed"], 1)
+        self.assertEqual(self.rpc.actions.count(("thread/compact/start", "t1")), 1)
+
+    def test_failed_or_interrupted_compaction_never_resumes(self):
+        for status, items, error in [
+            ("failed", True, None), ("interrupted", True, None),
+            ("failed", False, {"message": "Compaction failed"}),
+            ("completed", True, {"message": "Compaction failed"}),
+        ]:
+            with self.subTest(status=status, items=items, error=error):
+                self.content_failure()
+                self.state.sessions.clear()
+                self.rpc.actions.clear()
+                self.rpc.compact_immediately = False
+                self.watch.scan()
+                self.rpc.finish_compaction(status=status)
+                self.rpc.snapshots["t1"]["turn"]["error"] = error
+                if not items:
+                    self.rpc.snapshots["t1"]["turn"]["items"] = []
+                for _ in range(2):
+                    self.now += 120
+                    self.assertEqual(self.watch.scan()["compaction-failed"], 1)
+                self.assertNotIn(("resume", "t1"), self.rpc.actions)
+
+    def test_compaction_preserves_usage_and_enforces_remaining_budget(self):
+        for used in [150, 1000]:
+            with self.subTest(used=used):
+                self.content_failure(goal="blocked")
+                self.state.sessions.clear()
+                self.rpc.actions.clear()
+                self.rpc.compact_immediately = False
+                self.watch.scan()
+                self.rpc.finish_compaction()
+                self.rpc.snapshots["t1"]["goal"].update(tokensUsed=used, timeUsedSeconds=5)
+                self.now += 60
+                counts = self.watch.scan()
+                if used == 1000:
+                    self.assertEqual(counts["budget-exhausted"], 1)
+                    self.assertNotIn(("resume", "t1"), self.rpc.actions)
+                else:
+                    self.assertEqual(counts["resumed"], 1)
+                self.assertEqual(self.rpc.snapshots["t1"]["goal"]["tokensUsed"], used)
+
+    def test_existing_revert_recovery_state_can_finish_without_clearing_history(self):
+        self.args.idle_seconds = 0
+        self.args.errors_only = True
+        self.rpc.snapshots["t1"] = snapshot(goal="blocked", turn_status=None)
+        self.state.sessions["t1"] = {
+            "goal_created_at": 10, "attempts": 1, "next_attempt": 0,
+            "pending_revert": {"goal": copy.deepcopy(self.rpc.snapshots["t1"]["goal"]),
+                               "turn_id": "old-turn", "first_turn_id": "first-turn"},
+        }
+        self.state.save()
+        self.watch.state = State(self.path)
+        self.assertEqual(self.watch.scan()["resumed"], 1)
+        self.assertEqual(self.rpc.actions, [("resume", "t1")])
+        self.assertNotIn("pending_revert", State(self.path).sessions["t1"])
 
     def test_idle_grace_and_resume_all_active_sessions(self):
         self.rpc.snapshots.update(t2=snapshot(), paused=snapshot(goal="paused"))
@@ -559,8 +637,8 @@ class ProtocolTests(unittest.TestCase):
         self.runtime = "idle"
         self.goal_status = "active"
         self.turn = snapshot()["turn"]
-        self.revert_requests = []
-        self.oldest_turn = {"id": "first-turn", "status": "completed"}
+        self.compact_requests = []
+        self.compact_immediately = True
         self.disconnect_once = False
         self.resumed = threading.Event()
         self.server = unix_serve(self.handler, str(self.sock))
@@ -595,13 +673,15 @@ class ProtocolTests(unittest.TestCase):
             elif method == "thread/goal/get":
                 result = {"goal": snapshot(goal=self.goal_status)["goal"]}
             elif method == "thread/turns/list":
-                turn = self.oldest_turn if params.get("sortDirection") == "asc" else self.turn
-                result = {"data": [turn] if turn else []}
-            elif method == "thread/revert":
-                self.revert_requests.append(params)
-                self.turn = None
-                self.oldest_turn = None
-                result = {"thread": {"id": params["threadId"], "turns": []}}
+                result = {"data": [self.turn] if self.turn else []}
+            elif method == "thread/compact/start":
+                self.compact_requests.append(params)
+                self.turn = {"id": "compact-turn", "status": "completed", "error": None,
+                             "items": [{"id": "compact-item", "type": "contextCompaction"}]}
+                if not self.compact_immediately:
+                    self.turn["status"] = "inProgress"
+                    self.runtime = "active"
+                result = {}
             elif method == "thread/goal/set":
                 self.mutations.append(params)
                 self.runtime = "active"
@@ -638,14 +718,13 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertEqual(len(self.mutations), 1)
 
-    def test_cli_content_error_reverts_entire_history_then_resumes(self):
+    def test_cli_content_error_compacts_then_resumes(self):
         for message, field in [("This content can’t be shown", "message"),
                                ("This content can't be shown", "additionalDetails")]:
             with self.subTest(message=message):
                 self.methods.clear()
                 self.mutations.clear()
-                self.revert_requests.clear()
-                self.oldest_turn = {"id": "first-turn", "status": "completed"}
+                self.compact_requests.clear()
                 self.goal_status = "blocked"
                 self.runtime = "systemError"
                 self.turn = snapshot(turn_status="interrupted", error={field: message})["turn"]
@@ -653,10 +732,40 @@ class ProtocolTests(unittest.TestCase):
                     result = main(["--socket", str(self.sock), "--state-dir", state_dir,
                                    "--once", "--idle-seconds", "0", "--thread", "t1", "--errors-only"])
                 self.assertEqual(result, 0)
-                self.assertEqual(self.revert_requests, [{"threadId": "t1", "beforeTurnId": "first-turn"}])
+                self.assertEqual(self.compact_requests, [{"threadId": "t1"}])
                 self.assertEqual(self.mutations, [{"threadId": "t1", "status": "active", "origin": "user"}])
-                self.assertLess(self.methods.index("thread/revert"), self.methods.index("thread/goal/set"))
+                self.assertLess(self.methods.index("thread/compact/start"), self.methods.index("thread/goal/set"))
                 self.assertNotIn("thread/goal/clear", self.methods)
+                self.assertNotIn("thread/revert", self.methods)
+
+    def test_async_compaction_survives_reconnect_and_resumes_only_after_completion(self):
+        self.compact_immediately = False
+        self.goal_status = "blocked"
+        self.turn = snapshot(error={"message": "This content can’t be shown"})["turn"]
+        args = parse_args(["--idle-seconds", "0", "--jitter", "0", "--errors-only", "--thread", "t1"])
+        state_path = Path(self.temp.name) / "state.json"
+        now = 1000
+        rpc = RpcClient(self.sock)
+        try:
+            watch = Watchdog(rpc, State(state_path), args, clock=lambda: now, jitter=lambda *_: 1)
+            self.assertEqual(watch.scan()["compacting"], 1)
+            self.assertEqual(self.mutations, [])
+        finally:
+            rpc.close()
+        rpc = RpcClient(self.sock)
+        try:
+            watch = Watchdog(rpc, State(state_path), args, clock=lambda: now, jitter=lambda *_: 1)
+            now += 120
+            self.assertEqual(watch.scan()["running-or-waiting"], 1)
+            self.assertEqual(self.mutations, [])
+            self.turn["status"] = "completed"
+            self.runtime = "idle"
+            self.assertEqual(watch.scan()["resumed"], 1)
+            self.assertEqual(self.compact_requests, [{"threadId": "t1"}])
+            self.assertEqual(self.mutations, [{"threadId": "t1", "status": "active", "origin": "user"}])
+            self.assertNotIn("thread/revert", self.methods)
+        finally:
+            rpc.close()
 
     def test_cli_recovers_interrupted_goal_with_connection_error(self):
         self.goal_status = "blocked"
