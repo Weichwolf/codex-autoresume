@@ -31,6 +31,7 @@ VERSION = "0.1.0"
 SERVICE_NAME = "codex-autoresume.service"
 SERVICE_MARKER = "# Managed by codex-autoresume"
 LAUNCHD_LABEL = "com.weichwolf.codex-autoresume"
+USAGE_POLL_SECONDS = 60 * 60
 TRANSIENT = {
     "serverOverloaded", "internalServerError", "rateLimitExceeded", "flexUnavailable",
     "responseStreamConnectionFailed", "responseStreamDisconnected",
@@ -121,7 +122,7 @@ class RpcClient:
         thread = self.call("thread/read", {"threadId": thread_id})["thread"]
         goal = self.call("thread/goal/get", {"threadId": thread_id}).get("goal")
         turns = []
-        if goal and goal["status"] in {"active", "blocked", "stalled"}:
+        if goal and goal["status"] in {"active", "blocked", "stalled", "usageLimited"}:
             turns = self.call("thread/turns/list", {
                 "threadId": thread_id, "limit": 1, "sortDirection": "desc",
             })["data"]
@@ -178,6 +179,39 @@ def content_display_error(snapshot):
     ))
 
 
+def usage_limit_error(snapshot):
+    turn = snapshot["turn"]
+    return bool(turn and turn["status"] in {"failed", "interrupted"}
+                and error_kind(turn.get("error"))[0] == "usageLimitExceeded")
+
+
+def usage_limited(snapshot):
+    goal = snapshot["goal"]
+    return bool(goal and goal["status"] in {"active", "blocked", "stalled", "usageLimited"}
+                and (goal["status"] == "usageLimited" or usage_limit_error(snapshot)))
+
+
+def requires_compaction(snapshot, record):
+    return ((content_display_error(snapshot) and not usage_limited(snapshot))
+            or bool((record or {}).get("pending_compact") and usage_limit_error(snapshot)))
+
+
+def usage_reset(response, now):
+    # A deadline schedules another read; it never proves usage has recovered.
+    limits = response.get("rateLimits") or {}
+    resets = []
+    for name in ("primary", "secondary"):
+        window = limits.get(name) or {}
+        if window.get("usedPercent", 0) >= 100:
+            resets.append(window.get("resetsAt"))
+    individual = limits.get("individualLimit") or {}
+    if individual.get("limit") != "unlimited" and individual.get("remainingPercent", 100) <= 0:
+        resets.append(individual.get("resetsAt"))
+    return max((value for value in resets
+                if isinstance(value, (int, float)) and not isinstance(value, bool)
+                and math.isfinite(value) and value > now), default=now)
+
+
 def same_goal(left, right, *, include_usage=True):
     # Status and updatedAt can change without replacing the goal. Usage can
     # advance during compaction, but must stay unchanged before a mutation.
@@ -199,17 +233,19 @@ def compaction_completed(snapshot, pending):
             and not snapshot["turn"].get("error"))
 
 
-def recovery_reason(snapshot, record, errors_only=False):
+def recovery_reason(snapshot, record, errors_only=False, *, recover_usage=False):
     compact = (record or {}).get("pending_compact")
     if compact and same_goal(snapshot["goal"], compact["goal"], include_usage=False):
         turn = snapshot["turn"]
         if (turn and turn["id"] != compact["turn_id"]
-                and (turn["status"] in {"failed", "interrupted"} or turn.get("error"))):
+                and (turn["status"] in {"failed", "interrupted"} or turn.get("error"))
+                and not (recover_usage and usage_limit_error(snapshot))):
             return "compaction-failed"
         running = (snapshot["thread"]["status"]["type"] == "active"
                    or (turn and turn["status"] == "inProgress"))
         if ((compaction_completed(snapshot, compact) or running)
-                and snapshot["goal"]["status"] in {"active", "blocked", "stalled"}):
+                and (snapshot["goal"]["status"] in {"active", "blocked", "stalled"}
+                     or (recover_usage and snapshot["goal"]["status"] == "usageLimited"))):
             # Compaction can consume tokens. Keep the current accounting and
             # enforce its budget, while retaining the original recovery reason.
             snapshot = {**snapshot, "goal": {**snapshot["goal"], "status": "active"}}
@@ -222,15 +258,17 @@ def recovery_reason(snapshot, record, errors_only=False):
             # Retain all other guards, including pauses, budgets and running turns.
             snapshot = {**snapshot, "goal": {**snapshot["goal"], "status": "active"}}
             return blocked_reason(snapshot, errors_only=False)
-    return blocked_reason(snapshot, errors_only)
+    return blocked_reason(snapshot, errors_only, recover_usage=recover_usage)
 
 
-def blocked_reason(snapshot, errors_only=False):
+def blocked_reason(snapshot, errors_only=False, *, recover_usage=False):
     goal, turn = snapshot["goal"], snapshot["turn"]
-    if not goal or goal["status"] not in {"active", "blocked", "stalled"}:
+    usage_recovery = recover_usage and usage_limited(snapshot)
+    if not goal or (goal["status"] not in {"active", "blocked", "stalled"} and not usage_recovery):
         return "no-active-goal"
     retryable_turn = bool(turn and turn["status"] in {"failed", "interrupted"}
-                          and transient_error(turn.get("error")))
+                          and (transient_error(turn.get("error"))
+                               or (usage_recovery and usage_limit_error(snapshot))))
     # The UI labels a goal stalled when a provider error changes its persisted
     # status to blocked. Recover only when the latest failed or interrupted
     # turn carries a recognized retryable error, not a task blocker.
@@ -253,9 +291,10 @@ def blocked_reason(snapshot, errors_only=False):
         return "interrupted"
     error = (turn or {}).get("error")
     kind, status = error_kind(error)
-    if kind in TERMINAL or (status is not None and 400 <= status < 500 and status not in {408, 429}):
+    if ((kind in TERMINAL and not (usage_recovery and kind == "usageLimitExceeded"))
+            or (status is not None and 400 <= status < 500 and status not in {408, 429})):
         return "non-retryable-error"
-    if errors_only and not retryable_turn:
+    if errors_only and not retryable_turn and not usage_recovery:
         return "no-transient-error"
     return None
 
@@ -277,7 +316,7 @@ class State:
             for record in self.sessions.values():
                 if not isinstance(record, dict):
                     raise ValueError(f"Invalid session state: {path}")
-                for key in ("attempts", "next_attempt", "idle_since", "running_since"):
+                for key in ("attempts", "next_attempt", "idle_since", "running_since", "usage_next_check"):
                     value = record.get(key)
                     if value is not None and (not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0):
                         raise ValueError(f"Invalid {key} in state: {path}")
@@ -300,6 +339,37 @@ class Watchdog:
     def __init__(self, rpc, state, args, clock=time.time, jitter=random.uniform):
         self.rpc, self.state, self.args = rpc, state, args
         self.clock, self.jitter = clock, jitter
+
+    def usage_ready(self, snapshot, record, *, force=False):
+        now = self.clock()
+        if not force and now < record.get("usage_next_check", 0):
+            LOG.debug("USAGE WAIT %s: next quota check in %.0fs", snapshot["thread"]["id"],
+                      record["usage_next_check"] - now)
+            return "usage-wait"
+        # Persist a polling cooldown even when the RPC disconnects or fails.
+        record["usage_next_check"] = now + USAGE_POLL_SECONDS
+        if not self.args.dry_run:
+            self.state.save()
+        params = {"excludeResetCreditDetails": True}
+        if snapshot["thread"]["status"]["type"] != "notLoaded":
+            params["threadId"] = snapshot["thread"]["id"]
+        response = self.rpc.call("account/rateLimits/read", params)
+        if response.get("ordinaryUsageAllowed") is True:
+            record.pop("usage_next_check", None)
+            return None
+        reset = usage_reset(response, now)
+        if reset > now:
+            record["usage_next_check"] = min(record["usage_next_check"], reset)
+        reason = "usage-wait" if response.get("ordinaryUsageAllowed") is False else "usage-unavailable"
+        LOG.info("%sUSAGE WAIT %s: %s, next quota check in %.0fs",
+                 "DRY RUN " if self.args.dry_run else "", snapshot["thread"]["id"], reason,
+                 record["usage_next_check"] - now)
+        return reason
+
+    def reason(self, snapshot, record):
+        # This only selects candidates. usage_ready must separately authorize
+        # any recovery from usage limits before loading or resuming a thread.
+        return recovery_reason(snapshot, record, self.args.errors_only, recover_usage=True)
 
     def scan(self):
         counts = Counter()
@@ -336,7 +406,7 @@ class Watchdog:
         if pending and (not same_goal(snapshot["goal"], pending["goal"])
                         or (snapshot["turn"] and snapshot["turn"]["id"] != pending["turn_id"])):
             record.pop("pending_revert")
-        reason = recovery_reason(snapshot, record, self.args.errors_only)
+        reason = self.reason(snapshot, record)
         if reason:
             if reason == "running-or-waiting" and record:
                 record["idle_since"] = None
@@ -359,19 +429,25 @@ class Watchdog:
             record["idle_since"] = now
         record["running_since"] = None
         due = max(record["idle_since"] + self.args.idle_seconds, record.get("next_attempt", 0))
+        recovering_usage = usage_limited(snapshot)
+        if recovering_usage and now >= due:
+            reason = self.usage_ready(snapshot, record)
+            if reason:
+                return reason
         if self.args.dry_run:
-            action = "/compact, then /goal resume" if content_display_error(snapshot) else "/goal resume"
+            action = "/compact, then /goal resume" if requires_compaction(snapshot, record) else "/goal resume"
             LOG.info("DRY RUN %s: would %s in %.0fs (runtime=%s, turn=%s)",
                      thread_id, action, max(0, due - now), snapshot["thread"]["status"]["type"],
                      (snapshot["turn"] or {}).get("status", "none"))
-            return "would-compact-and-resume" if content_display_error(snapshot) else "would-resume"
+            return "would-compact-and-resume" if requires_compaction(snapshot, record) else "would-resume"
         if now < due:
             return "cooldown"
 
         # Recheck directly before mutation. A manual pause, a new turn, or a
         # changed goal observed here cancels this attempt.
         fresh = self.rpc.snapshot(thread_id)
-        if (recovery_reason(fresh, record, self.args.errors_only) or fingerprint(fresh) != key
+        if (self.reason(fresh, record) or fingerprint(fresh) != key
+                or usage_limited(fresh) != recovering_usage
                 or not same_goal(fresh["goal"], snapshot["goal"])):
             record["idle_since"] = None
             return "changed-before-resume"
@@ -390,15 +466,25 @@ class Watchdog:
         if fresh["thread"]["status"]["type"] == "notLoaded":
             self.rpc.call("thread/resume", {"threadId": thread_id, "excludeTurns": True})
             fresh = self.rpc.snapshot(thread_id)
-            if (recovery_reason(fresh, record, self.args.errors_only) or fingerprint(fresh) != key
+            if (self.reason(fresh, record) or fingerprint(fresh) != key
+                    or usage_limited(fresh) != recovering_usage
                     or not same_goal(fresh["goal"], snapshot["goal"])):
                 return "changed-after-load"
-        if content_display_error(fresh):
+            if recovering_usage:
+                reason = self.usage_ready(fresh, record, force=True)
+                if reason:
+                    return reason
+                fresh = self.rpc.snapshot(thread_id)
+                if (self.reason(fresh, record) or fingerprint(fresh) != key
+                        or not same_goal(fresh["goal"], snapshot["goal"])):
+                    return "changed-after-load"
+        if requires_compaction(fresh, record):
             before = fresh
             fresh = self.rpc.snapshot(thread_id)
-            if (blocked_reason(fresh, self.args.errors_only) or fingerprint(fresh) != key
+            if (blocked_reason(fresh, self.args.errors_only, recover_usage=True) or fingerprint(fresh) != key
                     or not same_goal(fresh["goal"], before["goal"])
-                    or not content_display_error(fresh)):
+                    or usage_limited(fresh) != recovering_usage
+                    or not requires_compaction(fresh, record)):
                 return "changed-before-compact"
             # The RPC only queues compaction. Persist its reason so subsequent
             # scans (and restarts) can wait for the completed compaction turn.
@@ -408,11 +494,21 @@ class Watchdog:
             LOG.info("COMPACT %s: /compact requested", thread_id)
             fresh = self.rpc.snapshot(thread_id)
             if (not same_goal(fresh["goal"], record["pending_compact"]["goal"], include_usage=False)
-                    or fresh["goal"]["status"] not in {"active", "blocked", "stalled"}):
+                    or fresh["goal"]["status"] not in {"active", "blocked", "stalled", "usageLimited"}):
                 return "changed-after-compact"
             if (not compaction_completed(fresh, record["pending_compact"])
-                    or recovery_reason(fresh, record, self.args.errors_only)):
+                    or self.reason(fresh, record)):
                 return "compacting"
+        if usage_limited(fresh):
+            reason = self.usage_ready(fresh, record, force=True)
+            if reason:
+                return reason
+            before = fresh
+            fresh = self.rpc.snapshot(thread_id)
+            if (self.reason(fresh, record) or fingerprint(fresh) != fingerprint(before)
+                    or usage_limited(fresh) != usage_limited(before)
+                    or not same_goal(fresh["goal"], before["goal"])):
+                return "changed-before-resume"
         self.rpc.resume(thread_id)
         compact = record.pop("pending_compact", None)
         if record.pop("pending_revert", None) is not None or compact is not None:
@@ -649,7 +745,7 @@ def parse_args(argv=None):
     parser.add_argument("--thread", action="append", help="Only watch this thread UUID; repeatable; default: all")
     parser.add_argument("--dry-run", action="store_true", help="Read sessions and log plans; no resume or state writes")
     parser.add_argument("--once", action="store_true", help="Scan once; normal idle grace still applies")
-    parser.add_argument("--errors-only", action="store_true", help="Only resume failed or interrupted turns with recognized retryable errors")
+    parser.add_argument("--errors-only", action="store_true", help="Only resume retryable failures or usage-limited goals after quota recovery")
     parser.add_argument("--interval", type=positive, default=15, help="Scan interval in seconds (default: 15)")
     parser.add_argument("--idle-seconds", type=nonnegative, default=60, help="Continuous observed idle grace (default: 60)")
     parser.add_argument("--initial-backoff", type=positive, default=60)
@@ -698,7 +794,7 @@ def main(argv=None):
             state = State(args.state_dir / f"{tag}.json")
             watchdog = Watchdog(None, state, args)
             LOG.info("Watching %s; mode=%s; scope=%s", args.socket,
-                     "dry-run" if args.dry_run else "resume", args.thread or "all active goals and goals stalled by transient errors")
+                     "dry-run" if args.dry_run else "resume", args.thread or "all active, transiently stalled, and usage-limited goals")
             while not stop.is_set():
                 try:
                     if rpc is None:

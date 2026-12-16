@@ -4,7 +4,7 @@ Automatically resume stalled Codex sessions through the local app-server. No ter
 
 Scans all non-archived sessions every 15 seconds. After 60 seconds of observed inactivity, it performs the equivalent of `/goal resume`, including for sessions not open in a terminal. Retries use persisted exponential backoff, capped at 15 minutes.
 
-Eligible sessions have an active goal, or a goal marked **stalled** by a capacity/connection error (reported as `blocked` by the app-server). Other blocked goals are left alone.
+Eligible sessions have an active goal, a goal marked **stalled** by a capacity/connection error (reported as `blocked` by the app-server), or a goal stopped by an account usage limit once the server confirms usage is available again. Other blocked goals are left alone.
 
 ## Install
 
@@ -44,13 +44,15 @@ On Linux, use `loginctl enable-linger "$USER"` to start at boot without logging 
 
 ## Options and behavior
 
-- `--errors-only`: only resume failed or interrupted turns with recognized retryable errors. By default, any eligible idle session with an active goal is considered.
+- `--errors-only`: only resume failed or interrupted turns with recognized retryable errors, or usage-limited goals after quota recovery. By default, any eligible idle session with an active goal is considered.
 - `--thread UUID`: watch a specific session; repeatable.
 - `--idle-seconds 120`: change the inactivity grace period.
 - `--socket PATH` / `--codex-home PATH`: use a different local server.
 - `--once`: scan once, respecting the normal grace period and cooldown.
 
 Interrupted turns are eligible only when the same turn carries a recognized retryable error. This includes stalled goals and `--errors-only` mode. The `interrupted` status or the generic "Conversation interrupted" message alone is not enough to trigger a retry.
+
+Goals with status `usageLimited`, or eligible goals whose latest failed/interrupted turn reports `usageLimitExceeded`, are checked through `account/rateLimits/read`. While blocked, the watcher checks at most once per hour, or at the reported reset if it occurs sooner. This detects early quota resets without waiting until the originally reported reset time. The next check survives restarts. Reset timestamps and percentages only schedule checks: resuming requires the server's explicit `ordinaryUsageAllowed: true`, which is checked again directly before `/goal resume`. Missing availability information or an unsupported endpoint leaves the goal stopped. Idle grace and retry backoff still apply; paused/completed goals, exhausted goal token budgets, and other terminal errors stay excluded. `--dry-run` reads quota information without loading or resuming threads or writing state.
 
 For the exact error text "This content can’t be shown" (also with a straight apostrophe), the watcher first performs `/compact` via `thread/compact/start`, then performs `/goal resume` on the same thread after a successful compaction turn. Compaction summarizes the context instead of deleting the conversation history. The watcher preserves the goal and token budget, retains current usage accounting, and checks the remaining budget before resuming. Unsupported or failed compaction never falls back to clearing history or a plain resume. The normal idle grace and backoff apply. Recovery state is saved before requesting compaction so a disconnect or restart can be recovered, including in `--errors-only` mode. Compaction progress is checked on subsequent scans without blocking other sessions; `--once` may return while compaction is still running. `--dry-run` previews this action without changing the session.
 
