@@ -11,7 +11,7 @@ from websockets.sync.server import unix_serve
 
 from autoresume import (
     RpcClient, RpcError, State, Watchdog, blocked_reason, main, parse_args,
-    single_instance, transient_error,
+    single_instance, transient_error, usage_reset,
 )
 
 
@@ -36,6 +36,9 @@ class FakeRpc:
         self.resume_error = None
         self.requests = []
         self.compact_immediately = True
+        self.usage_response = {"ordinaryUsageAllowed": True}
+        self.usage_reads = []
+        self.before_usage_read = None
 
     def threads(self):
         return [{"id": key} for key in self.snapshots]
@@ -51,6 +54,11 @@ class FakeRpc:
             raise self.resume_error
 
     def call(self, method, params):
+        if method == "account/rateLimits/read":
+            self.usage_reads.append(copy.deepcopy(params))
+            if self.before_usage_read:
+                self.before_usage_read()
+            return copy.deepcopy(self.usage_response)
         self.actions.append((method, params["threadId"]))
         self.requests.append((method, params))
         if method == "thread/resume":
@@ -605,12 +613,302 @@ class WatchdogTests(unittest.TestCase):
         self.assertEqual(self.rpc.actions, [])
 
 
+class UsageResetTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "state.json"
+        self.state = State(self.path)
+        self.args = parse_args(["--idle-seconds", "0", "--jitter", "0"])
+        self.now = 1000
+        self.rpc = FakeRpc({"t1": snapshot(goal="usageLimited", error={
+            "codexErrorInfo": "usageLimitExceeded",
+        })})
+        self.rpc.usage_response = self.limits(False, 1200)
+        self.watch = Watchdog(self.rpc, self.state, self.args, clock=lambda: self.now,
+                              jitter=lambda *_: 1)
+
+    @staticmethod
+    def limits(allowed, reset):
+        return {"ordinaryUsageAllowed": allowed, "rateLimits": {
+            "primary": {"usedPercent": 100, "resetsAt": reset}, "secondary": None,
+        }}
+
+    def test_periodic_check_detects_early_reset_across_restart_and_preserves_goal(self):
+        self.rpc.usage_response = self.limits(False, 10000)
+        goal = copy.deepcopy(self.rpc.snapshots["t1"]["goal"])
+        self.assertEqual(self.watch.scan()["usage-wait"], 1)
+        self.assertEqual(State(self.path).sessions["t1"]["usage_next_check"], 4600)
+        self.assertEqual(self.rpc.actions, [])
+        self.watch.state = State(self.path)
+        self.now = 4599
+        self.watch.scan()
+        self.assertEqual(len(self.rpc.usage_reads), 1)
+        self.now = 4600
+        self.rpc.usage_response = self.limits(True, 20000)
+        self.assertEqual(self.watch.scan()["resumed"], 1)
+        self.assertEqual(self.rpc.actions, [("resume", "t1")])
+        self.assertEqual(self.rpc.snapshots["t1"]["goal"], goal)
+        self.assertNotIn("usage_next_check", State(self.path).sessions["t1"])
+        self.assertEqual(self.rpc.usage_reads, [
+            {"threadId": "t1", "excludeResetCreditDetails": True},
+        ] * 3)
+
+    def test_reported_reset_sooner_than_poll_interval_is_checked_early(self):
+        self.rpc.usage_response = self.limits(False, 1020)
+        self.assertEqual(self.watch.scan()["usage-wait"], 1)
+        self.assertEqual(State(self.path).sessions["t1"]["usage_next_check"], 1020)
+        self.now = 1020
+        self.rpc.usage_response = self.limits(True, 2000)
+        self.assertEqual(self.watch.scan()["resumed"], 1)
+
+    def test_periodic_checks_continue_before_the_advertised_reset(self):
+        self.rpc.usage_response = self.limits(False, 100000)
+        self.watch.scan()
+        for now in [4600, 8200, 11800]:
+            self.now = now
+            self.assertEqual(self.watch.scan()["usage-wait"], 1)
+        self.assertEqual(len(self.rpc.usage_reads), 4)
+        self.assertEqual(self.rpc.actions, [])
+        self.now = 15400
+        self.rpc.usage_response = self.limits(True, 100000)
+        self.assertEqual(self.watch.scan()["resumed"], 1)
+
+    def test_usage_error_and_usage_limited_status_recover_in_errors_only_mode(self):
+        self.args.errors_only = True
+        self.rpc.usage_response = self.limits(True, 2000)
+        for goal in ["active", "blocked", "stalled", "usageLimited"]:
+            for turn in ["failed", "interrupted"]:
+                with self.subTest(goal=goal, turn=turn):
+                    self.state.sessions.clear()
+                    self.rpc.actions.clear()
+                    self.rpc.snapshots["t1"] = snapshot(goal=goal, turn_status=turn,
+                        error={"codexErrorInfo": "usageLimitExceeded"})
+                    self.assertEqual(self.watch.scan()["resumed"], 1)
+                    self.assertEqual(self.rpc.actions, [("resume", "t1")])
+        for turn in [None, "completed"]:
+            with self.subTest(turn=turn):
+                self.state.sessions.clear()
+                self.rpc.snapshots["t1"] = snapshot(goal="usageLimited", turn_status=turn)
+                if turn:
+                    self.rpc.snapshots["t1"]["turn"]["error"] = None
+                self.assertEqual(self.watch.scan()["resumed"], 1)
+
+    def test_elapsed_reset_never_substitutes_for_backend_permission(self):
+        self.watch.scan()
+        self.now = 1200
+        self.rpc.usage_response = self.limits(False, 1199)
+        self.rpc.usage_response["rateLimits"]["primary"]["usedPercent"] = 0
+        self.assertEqual(self.watch.scan()["usage-wait"], 1)
+        self.assertEqual(self.rpc.actions, [])
+        self.assertEqual(State(self.path).sessions["t1"]["usage_next_check"], 4800)
+
+    def test_missing_unknown_or_non_boolean_permission_never_resumes(self):
+        for value in [None, 1, "true"]:
+            with self.subTest(value=value):
+                self.state.sessions.clear()
+                self.rpc.usage_response = self.limits(value, 999)
+                self.assertEqual(self.watch.scan()["usage-unavailable"], 1)
+                self.assertEqual(self.rpc.actions, [])
+        self.state.sessions.clear()
+        self.rpc.usage_response = {"rateLimits": {"primary": {"usedPercent": 0}}}
+        self.assertEqual(self.watch.scan()["usage-unavailable"], 1)
+
+    def test_revoked_permission_is_rechecked_before_resume(self):
+        self.rpc.usage_response = self.limits(True, 2000)
+        def revoke():
+            if len(self.rpc.usage_reads) == 2:
+                self.rpc.usage_response = self.limits(False, 2000)
+        self.rpc.before_usage_read = revoke
+        self.assertEqual(self.watch.scan()["usage-wait"], 1)
+        self.assertEqual(self.rpc.actions, [])
+
+    def test_changes_during_initial_or_final_quota_read_cancel_resume(self):
+        for read in [1, 2]:
+            for change in ["pause", "complete", "new-turn", "objective", "budget", "spent", "terminal"]:
+                with self.subTest(read=read, change=change):
+                    self.setUp_snapshot()
+                    def race():
+                        if len(self.rpc.usage_reads) != read:
+                            return
+                        s = self.rpc.snapshots["t1"]
+                        if change in {"pause", "complete"}:
+                            s["goal"]["status"] = "paused" if change == "pause" else "complete"
+                        elif change == "new-turn":
+                            s["turn"]["id"] = "user-turn"
+                        elif change == "objective":
+                            s["goal"]["objective"] = "Different work"
+                        elif change == "budget":
+                            s["goal"]["tokenBudget"] += 100
+                        elif change == "spent":
+                            s["goal"]["tokensUsed"] = s["goal"]["tokenBudget"]
+                        else:
+                            s["turn"]["error"] = {"codexErrorInfo": "sessionBudgetExceeded"}
+                    self.rpc.before_usage_read = race
+                    self.assertEqual(self.watch.scan()["changed-before-resume"], 1)
+                    self.assertEqual(self.rpc.actions, [])
+
+    def setUp_snapshot(self):
+        self.state.sessions.clear()
+        self.rpc.usage_reads.clear()
+        self.rpc.actions.clear()
+        self.rpc.snapshots["t1"] = snapshot(goal="usageLimited",
+                                            error={"codexErrorInfo": "usageLimitExceeded"})
+        self.rpc.usage_response = self.limits(True, 2000)
+
+    def test_manual_pause_while_waiting_discards_recovery(self):
+        self.watch.scan()
+        self.rpc.snapshots["t1"]["goal"]["status"] = "paused"
+        self.now = 1200
+        self.rpc.usage_response = self.limits(True, 2000)
+        self.assertEqual(self.watch.scan()["no-active-goal"], 1)
+        self.assertEqual(self.rpc.actions, [])
+        self.assertEqual(len(self.rpc.usage_reads), 1)
+        self.assertNotIn("t1", State(self.path).sessions)
+
+    def test_budgets_terminal_errors_and_manual_interruptions_remain_blocked(self):
+        for change in ["budget-limited", "spent", "terminal", "manual-interruption", "running", "approval"]:
+            with self.subTest(change=change):
+                self.setUp_snapshot()
+                s = self.rpc.snapshots["t1"]
+                if change == "budget-limited":
+                    s["goal"]["status"] = "budgetLimited"
+                elif change == "spent":
+                    s["goal"]["tokensUsed"] = 1000
+                elif change == "terminal":
+                    s["turn"]["error"] = {"codexErrorInfo": "sessionBudgetExceeded"}
+                elif change == "manual-interruption":
+                    s["turn"].update(status="interrupted", error=None)
+                elif change == "running":
+                    s["turn"]["status"] = "inProgress"
+                else:
+                    s["thread"]["status"] = {"type": "active", "activeFlags": ["waitingOnApproval"]}
+                self.watch.scan()
+                self.assertEqual(self.rpc.actions, [])
+                self.assertEqual(self.rpc.usage_reads, [])
+
+    def test_grace_and_lost_resume_response_keep_normal_backoff(self):
+        self.args.idle_seconds = 60
+        self.rpc.usage_response = self.limits(True, 2000)
+        self.assertEqual(self.watch.scan()["cooldown"], 1)
+        self.now += 59
+        self.watch.scan()
+        self.assertEqual(self.rpc.usage_reads, [])
+        self.now += 1
+        self.rpc.resume_error = TimeoutError("resume response lost")
+        with self.assertRaises(TimeoutError):
+            self.watch.scan()
+        self.watch.state = State(self.path)
+        self.rpc.resume_error = None
+        self.now += 59
+        self.assertEqual(self.watch.scan()["cooldown"], 1)
+        self.assertEqual(self.rpc.actions, [("resume", "t1")])
+
+    def test_quota_rpc_failure_does_not_block_other_threads_or_poll_immediately(self):
+        self.rpc.snapshots["t2"] = snapshot()
+        original = self.rpc.call
+        def fail(method, params):
+            if method == "account/rateLimits/read":
+                self.rpc.usage_reads.append(params)
+                raise RpcError(method, {"code": -32601, "message": "Unsupported method"})
+            return original(method, params)
+        self.rpc.call = fail
+        counts = self.watch.scan()
+        self.assertEqual(counts["rpc-error"], 1)
+        self.assertEqual(counts["resumed"], 1)
+        self.watch.state = State(self.path)
+        self.assertEqual(self.watch.scan()["usage-wait"], 1)
+        self.assertEqual(len(self.rpc.usage_reads), 1)
+        self.assertEqual(self.rpc.actions, [("resume", "t2")])
+
+    def test_dry_run_reads_quota_without_loading_resuming_or_writing_state(self):
+        self.args.dry_run = True
+        self.rpc.snapshots["t1"]["thread"]["status"] = {"type": "notLoaded"}
+        self.assertEqual(self.watch.scan()["usage-wait"], 1)
+        self.assertEqual(self.rpc.actions, [])
+        self.assertFalse(self.path.exists())
+        self.state.sessions.clear()
+        self.rpc.usage_response = self.limits(True, 2000)
+        self.assertEqual(self.watch.scan()["would-resume"], 1)
+        self.assertEqual(self.rpc.actions, [])
+        self.assertFalse(self.path.exists())
+
+    def test_dormant_thread_rechecks_its_provider_after_loading(self):
+        self.rpc.snapshots["t1"]["thread"]["status"] = {"type": "notLoaded"}
+        self.rpc.usage_response = self.limits(True, 2000)
+        def different_provider():
+            if "threadId" in self.rpc.usage_reads[-1]:
+                self.rpc.usage_response = self.limits(False, 2000)
+        self.rpc.before_usage_read = different_provider
+        self.assertEqual(self.watch.scan()["usage-wait"], 1)
+        self.assertEqual(self.rpc.actions, [("thread/resume", "t1")])
+        self.assertEqual(self.rpc.usage_reads, [
+            {"excludeResetCreditDetails": True},
+            {"excludeResetCreditDetails": True, "threadId": "t1"},
+        ])
+
+    def test_usage_limit_during_compaction_waits_then_retries_compaction(self):
+        self.rpc.snapshots["t1"] = snapshot(error={"message": "This content can’t be shown"})
+        self.rpc.compact_immediately = False
+        self.assertEqual(self.watch.scan()["compacting"], 1)
+        self.rpc.finish_compaction(status="failed")
+        self.rpc.snapshots["t1"]["turn"]["error"] = {"codexErrorInfo": "usageLimitExceeded"}
+        self.rpc.snapshots["t1"]["goal"]["status"] = "usageLimited"
+        self.now += 60
+        self.assertEqual(self.watch.scan()["usage-wait"], 1)
+        self.now = 1200
+        self.rpc.usage_response = self.limits(True, 2000)
+        self.rpc.compact_immediately = True
+        original = self.rpc.call
+        def new_compact_turn(method, params):
+            result = original(method, params)
+            if method == "thread/compact/start":
+                self.rpc.snapshots["t1"]["turn"]["id"] = "second-compact-turn"
+            return result
+        self.rpc.call = new_compact_turn
+        self.assertEqual(self.watch.scan()["resumed"], 1)
+        self.assertEqual(self.rpc.actions, [
+            ("thread/compact/start", "t1"), ("thread/compact/start", "t1"), ("resume", "t1"),
+        ])
+
+    def test_quota_exhausted_after_successful_compaction_does_not_resume(self):
+        self.rpc.snapshots["t1"] = snapshot(error={"message": "This content can’t be shown"})
+        original = self.rpc.call
+        def exhaust(method, params):
+            result = original(method, params)
+            if method == "thread/compact/start":
+                self.rpc.snapshots["t1"]["goal"]["status"] = "usageLimited"
+            return result
+        self.rpc.call = exhaust
+        self.assertEqual(self.watch.scan()["usage-wait"], 1)
+        self.assertEqual(self.rpc.actions, [("thread/compact/start", "t1")])
+        self.now = 1200
+        self.rpc.usage_response = self.limits(True, 2000)
+        self.assertEqual(self.watch.scan()["resumed"], 1)
+        self.assertEqual(self.rpc.actions[-1], ("resume", "t1"))
+
+    def test_multiple_exhausted_windows_wait_for_last_reset(self):
+        response = self.limits(False, 1100)
+        response["rateLimits"]["secondary"] = {"usedPercent": 100, "resetsAt": 1200}
+        response["rateLimits"]["individualLimit"] = {
+            "limit": "50", "remainingPercent": 0, "resetsAt": 1300,
+        }
+        self.assertEqual(usage_reset(response, self.now), 1300)
+        response["rateLimits"]["individualLimit"]["limit"] = "unlimited"
+        self.assertEqual(usage_reset(response, self.now), 1200)
+        response["rateLimits"]["secondary"]["usedPercent"] = 99
+        self.assertEqual(usage_reset(response, self.now), 1100)
+        response["rateLimits"]["primary"]["resetsAt"] = None
+        self.assertEqual(usage_reset(response, self.now), self.now)
+
+
 class StateTests(unittest.TestCase):
     def test_corrupt_state_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             p = Path(directory) / "state.json"
             for content in ["broken", '{"version": 2, "sessions": {}}',
-                            '{"version": 1, "sessions": {"t": {"attempts": -1}}}']:
+                            '{"version": 1, "sessions": {"t": {"attempts": -1}}}',
+                            '{"version": 1, "sessions": {"t": {"usage_next_check": -1}}}']:
                 p.write_text(content)
                 with self.assertRaises(ValueError):
                     State(p)
@@ -641,6 +939,8 @@ class ProtocolTests(unittest.TestCase):
         self.compact_immediately = True
         self.disconnect_once = False
         self.resumed = threading.Event()
+        self.usage_response = {"ordinaryUsageAllowed": True}
+        self.usage_requests = []
         self.server = unix_serve(self.handler, str(self.sock))
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -672,6 +972,9 @@ class ProtocolTests(unittest.TestCase):
                 result = {"thread": {"id": params["threadId"], "status": {"type": self.runtime}}}
             elif method == "thread/goal/get":
                 result = {"goal": snapshot(goal=self.goal_status)["goal"]}
+            elif method == "account/rateLimits/read":
+                self.usage_requests.append(params)
+                result = self.usage_response
             elif method == "thread/turns/list":
                 result = {"data": [self.turn] if self.turn else []}
             elif method == "thread/compact/start":
@@ -717,6 +1020,39 @@ class ProtocolTests(unittest.TestCase):
                        "--once", "--idle-seconds", "0", "--thread", "t1"])
         self.assertEqual(result, 0)
         self.assertEqual(len(self.mutations), 1)
+
+    def test_hourly_quota_checks_resume_early_reset_after_reconnect(self):
+        self.goal_status = "usageLimited"
+        self.turn = snapshot(turn_status="completed")["turn"]
+        self.turn["error"] = None
+        self.usage_response = UsageResetTests.limits(False, 10000)
+        args = parse_args(["--idle-seconds", "0", "--jitter", "0", "--errors-only", "--thread", "t1"])
+        state_path = Path(self.temp.name) / "state.json"
+        now = 1000
+        rpc = RpcClient(self.sock)
+        try:
+            watch = Watchdog(rpc, State(state_path), args, clock=lambda: now, jitter=lambda *_: 1)
+            self.assertEqual(watch.scan()["usage-wait"], 1)
+            self.assertIn("thread/turns/list", self.methods)
+            self.assertEqual(self.mutations, [])
+        finally:
+            rpc.close()
+        rpc = RpcClient(self.sock)
+        try:
+            watch = Watchdog(rpc, State(state_path), args, clock=lambda: now, jitter=lambda *_: 1)
+            now = 4599
+            self.assertEqual(watch.scan()["usage-wait"], 1)
+            self.assertEqual(len(self.usage_requests), 1)
+            now = 4600
+            self.usage_response = UsageResetTests.limits(True, 20000)
+            self.assertEqual(watch.scan()["resumed"], 1)
+            self.assertEqual(self.mutations, [{"threadId": "t1", "status": "active", "origin": "user"}])
+            self.assertEqual(self.usage_requests, [
+                {"threadId": "t1", "excludeResetCreditDetails": True},
+            ] * 3)
+            self.assertNotIn("thread/compact/start", self.methods)
+        finally:
+            rpc.close()
 
     def test_cli_content_error_compacts_then_resumes(self):
         for message, field in [("This content can’t be shown", "message"),
